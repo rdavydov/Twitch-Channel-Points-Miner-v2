@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -45,8 +46,11 @@ logging.getLogger("werkzeug").setLevel(logging.ERROR)
 logging.getLogger("irc.client").setLevel(logging.ERROR)
 logging.getLogger("seleniumwire").setLevel(logging.ERROR)
 logging.getLogger("websocket").setLevel(logging.ERROR)
+logging.getLogger("urllib3").setLevel(logging.ERROR)
+logging.getLogger("charset_normalizer").setLevel(logging.ERROR)
 
 logger = logging.getLogger(__name__)
+STARTUP_MAX_WORKERS = 6
 
 
 class TwitchChannelPointsMiner:
@@ -208,7 +212,43 @@ class TwitchChannelPointsMiner:
         followers: bool = False,
         followers_order: FollowersOrder = FollowersOrder.ASC,
     ):
-        self.run(streamers=streamers, blacklist=blacklist, followers=followers)
+        self.run(
+            streamers=streamers,
+            blacklist=blacklist,
+            followers=followers,
+            followers_order=followers_order,
+        )
+
+    def _init_streamer(self, username, streamers_dict):
+        try:
+            streamer = (
+                streamers_dict[username]
+                if isinstance(streamers_dict[username], Streamer) is True
+                else Streamer(username)
+            )
+            streamer.settings = set_default_settings(
+                streamer.settings, Settings.streamer_settings
+            )
+            streamer.settings.bet = set_default_settings(
+                streamer.settings.bet, Settings.streamer_settings.bet
+            )
+            streamer.channel_id = self.twitch.get_channel_id(username)
+            if streamer.settings.chat != ChatPresence.NEVER:
+                streamer.irc_chat = ThreadChat(
+                    self.username,
+                    self.twitch.twitch_login.get_auth_token(),
+                    streamer.username,
+                )
+            self.twitch.load_channel_points_context(streamer)
+            self.twitch.check_streamer_online(streamer)
+            # self.twitch.viewer_is_mod(streamer)
+            return streamer
+        except StreamerDoesNotExistException:
+            logger.info(
+                f"Streamer {username} does not exist",
+                extra={"emoji": ":cry:"},
+            )
+            return None
 
     def run(
         self,
@@ -259,50 +299,20 @@ class TwitchChannelPointsMiner:
                 f"Loading data for {len(streamers_name)} streamers. Please wait...",
                 extra={"emoji": ":nerd_face:"},
             )
-            for username in streamers_name:
-                if username in streamers_name:
-                    time.sleep(random.uniform(0.3, 0.7))
-                    try:
-                        streamer = (
-                            streamers_dict[username]
-                            if isinstance(streamers_dict[username], Streamer) is True
-                            else Streamer(username)
-                        )
-                        streamer.channel_id = self.twitch.get_channel_id(username)
-                        streamer.settings = set_default_settings(
-                            streamer.settings, Settings.streamer_settings
-                        )
-                        streamer.settings.bet = set_default_settings(
-                            streamer.settings.bet, Settings.streamer_settings.bet
-                        )
-                        if streamer.settings.chat != ChatPresence.NEVER:
-                            streamer.irc_chat = ThreadChat(
-                                self.username,
-                                self.twitch.twitch_login.get_auth_token(),
-                                streamer.username,
-                            )
-                        self.streamers.append(streamer)
-                    except StreamerDoesNotExistException:
-                        logger.info(
-                            f"Streamer {username} does not exist",
-                            extra={"emoji": ":cry:"},
-                        )
-
-            # Populate the streamers with default values.
-            # 1. Load channel points and auto-claim bonus
-            # 2. Check if streamers are online
-            # 3. DEACTIVATED: Check if the user is a moderator. (was used before the 5th of April 2021 to deactivate predictions)
-            for streamer in self.streamers:
-                time.sleep(random.uniform(0.3, 0.7))
-                try:
-                    self.twitch.load_channel_points_context(streamer)
-                    self.twitch.check_streamer_online(streamer)
-                    # self.twitch.viewer_is_mod(streamer)
-                except StreamerDoesNotExistException:
-                    logger.info(
-                        f"Streamer {streamer.username} does not exist",
-                        extra={"emoji": ":cry:"},
-                    )
+            if streamers_name:
+                self.twitch.twitch_login.get_user_id()
+                self.twitch.update_client_version()
+                max_workers = min(STARTUP_MAX_WORKERS, len(streamers_name))
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = [
+                        executor.submit(self._init_streamer, username, streamers_dict)
+                        for username in streamers_name
+                    ]
+                    self.streamers = [
+                        streamer
+                        for future in futures
+                        if (streamer := future.result()) is not None
+                    ]
 
             self.original_streamers = [
                 streamer.channel_points for streamer in self.streamers
@@ -319,13 +329,14 @@ class TwitchChannelPointsMiner:
                 at_least_one_value_in_settings_is(self.streamers, "claim_drops", True)
                 is True
             ):
+                sync_ready = threading.Event()
                 self.sync_campaigns_thread = threading.Thread(
                     target=self.twitch.sync_campaigns,
-                    args=(self.streamers,),
+                    args=(self.streamers, 3, sync_ready),
                 )
                 self.sync_campaigns_thread.name = "Sync campaigns/inventory"
                 self.sync_campaigns_thread.start()
-                time.sleep(30)
+                sync_ready.wait(timeout=30)
 
             self.minute_watcher_thread = threading.Thread(
                 target=self.twitch.send_minute_watched_events,
@@ -415,7 +426,7 @@ class TwitchChannelPointsMiner:
     def end(self, signum, frame):
         if not self.running:
             return
-        
+
         logger.info("CTRL+C Detected! Please wait just a moment!")
 
         for streamer in self.streamers:
@@ -436,6 +447,9 @@ class TwitchChannelPointsMiner:
 
         if self.sync_campaigns_thread is not None:
             self.sync_campaigns_thread.join()
+
+        if self.twitch is not None and hasattr(self.twitch, "session"):
+            self.twitch.session.close()
 
         # Check if all the mutex are unlocked.
         # Prevent breaks of .json file
@@ -494,19 +508,25 @@ class TwitchChannelPointsMiner:
                     self.streamers[streamer_index].channel_points
                     - self.original_streamers[streamer_index]
                 )
-                
+
                 from colorama import Fore
+
                 streamer_highlight = Fore.YELLOW
-                
+
                 streamer_gain = (
                     f"{streamer_highlight}{self.streamers[streamer_index]}{Fore.RESET}, Total Points Gained: {_millify(gained)}"
                     if Settings.logger.less
                     else f"{streamer_highlight}{repr(self.streamers[streamer_index])}{Fore.RESET}, Total Points Gained (after farming - before farming): {_millify(gained)}"
                 )
-                
-                indent = ' ' * 25
-                streamer_history = '\n'.join(f"{indent}{history}" for history in self.streamers[streamer_index].print_history().split('; ')) 
-                
+
+                indent = " " * 25
+                streamer_history = "\n".join(
+                    f"{indent}{history}"
+                    for history in self.streamers[streamer_index]
+                    .print_history()
+                    .split("; ")
+                )
+
                 logger.info(
                     f"{streamer_gain}\n{streamer_history}",
                     extra={"emoji": ":moneybag:"},
