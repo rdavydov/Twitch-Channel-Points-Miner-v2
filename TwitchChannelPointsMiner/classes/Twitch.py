@@ -5,22 +5,21 @@
 
 
 import copy
+import json
 import logging
 import os
 import random
 import re
 import string
+import threading
 import time
-import requests
-import validators
-# import json
-
 from pathlib import Path
 from secrets import choice, token_hex
-from typing import Dict, Any
-# from urllib.parse import quote
-# from base64 import urlsafe_b64decode
-# from datetime import datetime
+from typing import Any, Dict
+
+import requests
+import validators
+from requests.adapters import HTTPAdapter
 
 from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
 from TwitchChannelPointsMiner.classes.entities.CommunityGoal import CommunityGoal
@@ -48,8 +47,22 @@ from TwitchChannelPointsMiner.utils import (
     internet_connection_available,
 )
 
+# import json
+
+
+# from urllib.parse import quote
+# from base64 import urlsafe_b64decode
+# from datetime import datetime
+
+
 logger = logging.getLogger(__name__)
 JsonType = Dict[str, Any]
+DEFAULT_HTTP_TIMEOUT = (5, 15)
+CLIENT_VERSION_TTL = 6 * 3600
+CLIENT_VERSION_RETRY_BACKOFF = 60
+SPADE_URL_TTL = 6 * 3600
+PLAYBACK_TOKEN_REFRESH_MARGIN = 120
+PLAYBACK_TOKEN_DEFAULT_TTL = 600
 
 
 class Twitch(object):
@@ -63,6 +76,15 @@ class Twitch(object):
         # "integrity_expire",
         "client_session",
         "client_version",
+        "client_version_updated_at",
+        "_client_version_retry_at",
+        "_client_version_lock",
+        "_spade_url",
+        "_spade_url_updated_at",
+        "_spade_url_lock",
+        "_playback_tokens",
+        "_playback_tokens_lock",
+        "session",
         "twilight_build_id_pattern",
     ]
 
@@ -82,6 +104,18 @@ class Twitch(object):
         # self.integrity_expire = 0
         self.client_session = token_hex(16)
         self.client_version = CLIENT_VERSION
+        self.client_version_updated_at = 0.0
+        self._client_version_retry_at = 0.0
+        self._client_version_lock = threading.Lock()
+        self._spade_url = None
+        self._spade_url_updated_at = 0.0
+        self._spade_url_lock = threading.Lock()
+        self._playback_tokens = {}
+        self._playback_tokens_lock = threading.Lock()
+        self.session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         self.twilight_build_id_pattern = re.compile(
             r'window\.__twilightBuildID\s*=\s*"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"'
         )
@@ -132,29 +166,69 @@ class Twitch(object):
                     {"event": "minute-watched", "properties": event_properties}
                 ]
 
-    def get_spade_url(self, streamer):
-        try:
-            # fixes AttributeError: 'NoneType' object has no attribute 'group'
-            # headers = {"User-Agent": self.user_agent}
-            from TwitchChannelPointsMiner.constants import USER_AGENTS
+    def get_spade_url(self, streamer, force: bool = False):
+        if (
+            not force
+            and self._spade_url
+            and (time.time() - self._spade_url_updated_at) < SPADE_URL_TTL
+        ):
+            streamer.stream.spade_url = self._spade_url
+            return
 
-            headers = {"User-Agent": USER_AGENTS["Linux"]["FIREFOX"]}
+        with self._spade_url_lock:
+            if (
+                not force
+                and self._spade_url
+                and (time.time() - self._spade_url_updated_at) < SPADE_URL_TTL
+            ):
+                streamer.stream.spade_url = self._spade_url
+                return
 
-            main_page_request = requests.get(
-                streamer.streamer_url, headers=headers)
-            response = main_page_request.text
-            # logger.info(response)
-            regex_settings = "(https://static.twitchcdn.net/config/settings.*?js|https://assets.twitch.tv/config/settings.*?.js)"
-            settings_url = re.search(regex_settings, response).group(1)
+            try:
+                # fixes AttributeError: 'NoneType' object has no attribute 'group'
+                # headers = {"User-Agent": self.user_agent}
+                from TwitchChannelPointsMiner.constants import USER_AGENTS
 
-            settings_request = requests.get(settings_url, headers=headers)
-            response = settings_request.text
-            regex_spade = '"spade_url":"(.*?)"'
-            streamer.stream.spade_url = re.search(
-                regex_spade, response).group(1)
-        except requests.exceptions.RequestException as e:
-            logger.error(
-                f"Something went wrong during extraction of 'spade_url': {e}")
+                headers = {"User-Agent": USER_AGENTS["Linux"]["FIREFOX"]}
+
+                main_page_request = self.session.get(
+                    streamer.streamer_url, headers=headers, timeout=DEFAULT_HTTP_TIMEOUT
+                )
+                response = main_page_request.text
+                # logger.info(response)
+                regex_settings = "(https://static.twitchcdn.net/config/settings.*?js|https://assets.twitch.tv/config/settings.*?.js)"
+                settings_match = re.search(regex_settings, response)
+                if not settings_match:
+                    logger.error(
+                        f"Unable to extract settings URL for {streamer.username}"
+                    )
+                    if self._spade_url:
+                        streamer.stream.spade_url = self._spade_url
+                    return
+                settings_url = settings_match.group(1)
+
+                settings_request = self.session.get(
+                    settings_url, headers=headers, timeout=DEFAULT_HTTP_TIMEOUT
+                )
+                response = settings_request.text
+                regex_spade = '"spade_url":"(.*?)"'
+                spade_match = re.search(regex_spade, response)
+                if not spade_match:
+                    logger.error(
+                        f"Unable to extract 'spade_url' for {streamer.username}"
+                    )
+                    if self._spade_url:
+                        streamer.stream.spade_url = self._spade_url
+                    return
+                self._spade_url = spade_match.group(1)
+                self._spade_url_updated_at = time.time()
+                streamer.stream.spade_url = self._spade_url
+            except requests.exceptions.RequestException as e:
+                logger.error(
+                    f"Something went wrong during extraction of 'spade_url': {e}"
+                )
+                if self._spade_url:
+                    streamer.stream.spade_url = self._spade_url
 
     def get_broadcast_id(self, streamer):
         json_data = copy.deepcopy(GQLOperations.WithIsStreamLiveQuery)
@@ -168,8 +242,7 @@ class Twitch(object):
                 raise StreamerIsOfflineException
 
     def get_stream_info(self, streamer):
-        json_data = copy.deepcopy(
-            GQLOperations.VideoPlayerStreamInfoOverlayChannel)
+        json_data = copy.deepcopy(GQLOperations.VideoPlayerStreamInfoOverlayChannel)
         json_data["variables"] = {"channel": streamer.username}
         response = self.post_gql_request(json_data)
         if response != {}:
@@ -184,8 +257,8 @@ class Twitch(object):
 
         if streamer.is_online is False:
             try:
-                self.get_spade_url(streamer)
                 self.update_stream(streamer)
+                self.get_spade_url(streamer)
             except StreamerIsOfflineException:
                 streamer.set_offline()
             else:
@@ -241,8 +314,7 @@ class Twitch(object):
 
             logger.info(
                 f"Joining raid from {streamer} to {raid.target_login}!",
-                extra={"emoji": ":performing_arts:",
-                       "event": Events.JOIN_RAID},
+                extra={"emoji": ":performing_arts:", "event": Events.JOIN_RAID},
             )
 
     def viewer_is_mod(self, streamer):
@@ -275,7 +347,7 @@ class Twitch(object):
 
     def post_gql_request(self, json_data):
         try:
-            response = requests.post(
+            response = self.session.post(
                 GQLOperations.url,
                 json=json_data,
                 headers={
@@ -287,15 +359,19 @@ class Twitch(object):
                     "User-Agent": self.user_agent,
                     "X-Device-Id": self.device_id,
                 },
+                timeout=DEFAULT_HTTP_TIMEOUT,
             )
             logger.debug(
                 f"Data: {json_data}, Status code: {response.status_code}, Content: {response.text}"
             )
             return response.json()
-        except requests.exceptions.RequestException as e:
-            logger.error(
-                f"Error with GQLOperations ({json_data['operationName']}): {e}"
+        except (requests.exceptions.RequestException, ValueError) as e:
+            operation_name = (
+                json_data.get("operationName", "unknown")
+                if isinstance(json_data, dict)
+                else "batch"
             )
+            logger.error(f"Error with GQLOperations ({operation_name}): {e}")
             return {}
 
     # Request for Integrity Token
@@ -354,24 +430,115 @@ class Twitch(object):
         else:
             return False"""
 
-    def update_client_version(self):
-        try:
-            response = requests.get(URL)
-            if response.status_code != 200:
-                logger.debug(
-                    f"Error with update_client_version: {response.status_code}"
+    def update_client_version(self, force: bool = False):
+        if not force:
+            now = time.time()
+            if (
+                self.client_version_updated_at > 0
+                and (now - self.client_version_updated_at) < CLIENT_VERSION_TTL
+            ) or now < self._client_version_retry_at:
+                return self.client_version
+
+        with self._client_version_lock:
+            if not force:
+                now = time.time()
+                if (
+                    self.client_version_updated_at > 0
+                    and (now - self.client_version_updated_at) < CLIENT_VERSION_TTL
+                ) or now < self._client_version_retry_at:
+                    return self.client_version
+
+            try:
+                response = self.session.get(URL, timeout=DEFAULT_HTTP_TIMEOUT)
+                if response.status_code != 200:
+                    self._client_version_retry_at = (
+                        time.time() + CLIENT_VERSION_RETRY_BACKOFF
+                    )
+                    logger.debug(
+                        f"Error with update_client_version: {response.status_code}"
+                    )
+                    return self.client_version
+                matcher = re.search(self.twilight_build_id_pattern, response.text)
+                if not matcher:
+                    self._client_version_retry_at = (
+                        time.time() + CLIENT_VERSION_RETRY_BACKOFF
+                    )
+                    logger.debug("Error with update_client_version: no match")
+                    return self.client_version
+                self.client_version = matcher.group(1)
+                self.client_version_updated_at = time.time()
+                self._client_version_retry_at = 0.0
+                logger.debug(f"Client version: {self.client_version}")
+                return self.client_version
+            except requests.exceptions.RequestException as e:
+                self._client_version_retry_at = (
+                    time.time() + CLIENT_VERSION_RETRY_BACKOFF
                 )
+                logger.error(f"Error with update_client_version: {e}")
                 return self.client_version
-            matcher = re.search(self.twilight_build_id_pattern, response.text)
-            if not matcher:
-                logger.debug("Error with update_client_version: no match")
-                return self.client_version
-            self.client_version = matcher.group(1)
-            logger.debug(f"Client version: {self.client_version}")
-            return self.client_version
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Error with update_client_version: {e}")
-            return self.client_version
+
+    def _get_playback_access_token(self, streamer, force_refresh: bool = False):
+        if not force_refresh:
+            with self._playback_tokens_lock:
+                cached = self._playback_tokens.get(streamer.username)
+                if (
+                    cached is not None
+                    and (cached[2] - time.time()) > PLAYBACK_TOKEN_REFRESH_MARGIN
+                ):
+                    return cached[0], cached[1], True, False
+
+        json_data = copy.deepcopy(GQLOperations.PlaybackAccessToken)
+        json_data["variables"] = {
+            "login": streamer.username,
+            "isLive": True,
+            "isVod": False,
+            "vodID": "",
+            "playerType": "site",
+            # "playerType": "picture-by-picture",
+            "platform": "web",
+        }
+
+        responsePlaybackAccessToken = self.post_gql_request(json_data)
+        logger.debug(f"Sent PlaybackAccessToken request for {streamer}")
+
+        if not responsePlaybackAccessToken:
+            logger.error(f"Invalid response from Twitch: {responsePlaybackAccessToken}")
+            return None, None, False, True
+
+        if "data" not in responsePlaybackAccessToken:
+            logger.error(f"Invalid response from Twitch: {responsePlaybackAccessToken}")
+            return None, None, False, False
+
+        streamPlaybackAccessToken = responsePlaybackAccessToken["data"].get(
+            "streamPlaybackAccessToken", {}
+        )
+        signature = streamPlaybackAccessToken.get("signature")
+        value = streamPlaybackAccessToken.get("value")
+
+        if not signature or not value:
+            logger.error(
+                f"Missing signature or value in Twitch response: {responsePlaybackAccessToken}"
+            )
+            return None, None, False, False
+
+        now = time.time()
+        expires_at = now + PLAYBACK_TOKEN_DEFAULT_TTL
+        try:
+            parsed_value = json.loads(value) if isinstance(value, str) else {}
+            expires = parsed_value.get("expires")
+            if isinstance(expires, (int, float)) and expires > now:
+                expires_at = float(expires)
+        except (ValueError, TypeError):
+            pass
+
+        with self._playback_tokens_lock:
+            self._playback_tokens[streamer.username] = (
+                signature,
+                value,
+                expires_at,
+            )
+
+        return signature, value, False, False
 
     def send_minute_watched_events(self, streamers, priority, chunk_size=3):
         while self.running:
@@ -408,14 +575,16 @@ class Twitch(object):
 
                     if prior == Priority.ORDER:
                         # Get the first 2 items, they are already in order
-                        streamers_watching.update(streamers_index[:remaining_watch_amount()])
+                        streamers_watching.update(
+                            streamers_index[: remaining_watch_amount()]
+                        )
 
-                    elif prior in [Priority.POINTS_ASCENDING, Priority.POINTS_DESCENDING]:
+                    elif prior in [
+                        Priority.POINTS_ASCENDING,
+                        Priority.POINTS_DESCENDING,
+                    ]:
                         items = [
-                            {
-                                "points": streamers[index].channel_points,
-                                "index": index
-                            }
+                            {"points": streamers[index].channel_points, "index": index}
                             for index in streamers_index
                         ]
                         items = sorted(
@@ -425,7 +594,11 @@ class Twitch(object):
                                 True if prior == Priority.POINTS_DESCENDING else False
                             ),
                         )
-                        streamers_watching.update([item["index"] for item in items][:remaining_watch_amount()])
+                        streamers_watching.update(
+                            [item["index"] for item in items][
+                                : remaining_watch_amount()
+                            ]
+                        )
 
                     elif prior == Priority.STREAK:
                         """
@@ -441,8 +614,7 @@ class Twitch(object):
                                 and (
                                     streamers[index].offline_at == 0
                                     or (
-                                        (time.time() -
-                                         streamers[index].offline_at)
+                                        (time.time() - streamers[index].offline_at)
                                         // 60
                                     )
                                     > 30
@@ -469,11 +641,12 @@ class Twitch(object):
                         ]
                         streamers_with_multiplier = sorted(
                             streamers_with_multiplier,
-                            key=lambda x: streamers[x].total_points_multiplier(
-                            ),
+                            key=lambda x: streamers[x].total_points_multiplier(),
                             reverse=True,
                         )
-                        streamers_watching.update(streamers_with_multiplier[:remaining_watch_amount()])
+                        streamers_watching.update(
+                            streamers_with_multiplier[: remaining_watch_amount()]
+                        )
 
                 streamers_watching = list(streamers_watching)[:max_watch_amount]
 
@@ -484,45 +657,20 @@ class Twitch(object):
                     try:
                         ####################################
                         # Start of fix for 2024/5 API Change
-                        # Create the JSON data for the GraphQL request
-                        json_data = copy.deepcopy(
-                            GQLOperations.PlaybackAccessToken)
-                        json_data["variables"] = {
-                            "login": streamers[index].username,
-                            "isLive": True,
-                            "isVod": False,
-                            "vodID": "",
-                            "playerType": "site",
-                            # "playerType": "picture-by-picture",
-                            "platform": "web"
-                        }
-
-                        # Get signature and value using the post_gql_request method
                         try:
-                            responsePlaybackAccessToken = self.post_gql_request(
-                                json_data)
-                            logger.debug(
-                                f"Sent PlaybackAccessToken request for {streamers[index]}")
-
-                            if 'data' not in responsePlaybackAccessToken:
-                                logger.error(
-                                    f"Invalid response from Twitch: {responsePlaybackAccessToken}")
+                            signature, value, from_cache, network_failed = (
+                                self._get_playback_access_token(streamers[index])
+                            )
+                            if network_failed:
+                                self.__check_connection_handler(chunk_size)
                                 continue
-
-                            streamPlaybackAccessToken = responsePlaybackAccessToken["data"].get(
-                                'streamPlaybackAccessToken', {})
-                            signature = streamPlaybackAccessToken.get(
-                                "signature")
-                            value = streamPlaybackAccessToken.get("value")
-
                             if not signature or not value:
-                                logger.error(
-                                    f"Missing signature or value in Twitch response: {responsePlaybackAccessToken}")
                                 continue
 
                         except Exception as e:
                             logger.error(
-                                f"Error fetching PlaybackAccessToken for {streamers[index]}: {str(e)}")
+                                f"Error fetching PlaybackAccessToken for {streamers[index]}: {str(e)}"
+                            )
                             continue
 
                         # encoded_value = quote(json.dumps(value))
@@ -531,7 +679,7 @@ class Twitch(object):
                         RequestBroadcastQualitiesURL = f"https://usher.ttvnw.net/api/channel/hls/{streamers[index].username}.m3u8?sig={signature}&token={value}"
 
                         # Get list of video qualities
-                        responseBroadcastQualities = requests.get(
+                        responseBroadcastQualities = self.session.get(
                             RequestBroadcastQualitiesURL,
                             headers={"User-Agent": self.user_agent},
                             timeout=20,
@@ -539,18 +687,41 @@ class Twitch(object):
                         logger.debug(
                             f"Send RequestBroadcastQualitiesURL request for {streamers[index]} - Status code: {responseBroadcastQualities.status_code}"
                         )
+                        if responseBroadcastQualities.status_code != 200 and from_cache:
+                            with self._playback_tokens_lock:
+                                self._playback_tokens.pop(
+                                    streamers[index].username, None
+                                )
+                            signature, value, _, network_failed = (
+                                self._get_playback_access_token(
+                                    streamers[index], force_refresh=True
+                                )
+                            )
+                            if network_failed:
+                                self.__check_connection_handler(chunk_size)
+                                continue
+                            if not signature or not value:
+                                continue
+                            RequestBroadcastQualitiesURL = f"https://usher.ttvnw.net/api/channel/hls/{streamers[index].username}.m3u8?sig={signature}&token={value}"
+                            responseBroadcastQualities = self.session.get(
+                                RequestBroadcastQualitiesURL,
+                                headers={"User-Agent": self.user_agent},
+                                timeout=20,
+                            )
+                            logger.debug(
+                                f"Retry RequestBroadcastQualitiesURL request for {streamers[index]} - Status code: {responseBroadcastQualities.status_code}"
+                            )
                         if responseBroadcastQualities.status_code != 200:
                             continue
                         BroadcastQualities = responseBroadcastQualities.text
 
                         # Just takes the last line, which should be the URL for the lowest quality
-                        BroadcastLowestQualityURL = BroadcastQualities.split(
-                            "\n")[-1]
+                        BroadcastLowestQualityURL = BroadcastQualities.split("\n")[-1]
                         if not validators.url(BroadcastLowestQualityURL):
                             continue
 
                         # Get list of video URLs
-                        responseStreamURLList = requests.get(
+                        responseStreamURLList = self.session.get(
                             BroadcastLowestQualityURL,
                             headers={"User-Agent": self.user_agent},
                             timeout=20,
@@ -568,7 +739,7 @@ class Twitch(object):
                             continue
 
                         # Perform a HEAD request to simulate watching the stream
-                        responseStreamLowestQualityURL = requests.head(
+                        responseStreamLowestQualityURL = self.session.head(
                             StreamLowestQualityURL,
                             headers={"User-Agent": self.user_agent},
                             timeout=20,
@@ -580,7 +751,11 @@ class Twitch(object):
                             continue
                         # End of fix for 2024/5 API Change
                         ##################################
-                        response = requests.post(
+                        if not streamers[index].stream.spade_url:
+                            self.get_spade_url(streamers[index])
+                            if not streamers[index].stream.spade_url:
+                                continue
+                        response = self.session.post(
                             streamers[index].stream.spade_url,
                             data=streamers[index].stream.encode_payload(),
                             headers={"User-Agent": self.user_agent},
@@ -621,7 +796,7 @@ class Twitch(object):
                                                     "skip_discord": True,
                                                     "skip_webhook": True,
                                                     "skip_matrix": True,
-                                                    "skip_gotify": True
+                                                    "skip_gotify": True,
                                                 },
                                             )
 
@@ -648,23 +823,20 @@ class Twitch(object):
                                             )
 
                     except requests.exceptions.ConnectionError as e:
-                        logger.error(
-                            f"Error while trying to send minute watched: {e}")
+                        logger.error(f"Error while trying to send minute watched: {e}")
                         self.__check_connection_handler(chunk_size)
                     except requests.exceptions.Timeout as e:
-                        logger.error(
-                            f"Error while trying to send minute watched: {e}")
-
-                    self.__chuncked_sleep(
-                        next_iteration - time.time(), chunk_size=chunk_size
-                    )
+                        logger.error(f"Error while trying to send minute watched: {e}")
+                    finally:
+                        self.__chuncked_sleep(
+                            next_iteration - time.time(), chunk_size=chunk_size
+                        )
 
                 if streamers_watching == []:
                     # self.__chuncked_sleep(60, chunk_size=chunk_size)
                     self.__chuncked_sleep(20, chunk_size=chunk_size)
             except Exception:
-                logger.error(
-                    "Exception raised in send minute watched", exc_info=True)
+                logger.error("Exception raised in send minute watched", exc_info=True)
 
     # === CHANNEL POINTS / PREDICTION === #
     # Load the amount of current points for a channel, check if a bonus is available
@@ -675,7 +847,9 @@ class Twitch(object):
         response = self.post_gql_request(json_data)
         if response != {}:
             if "data" not in response or response["data"] is None:
-                logger.warning(f"Invalid response from load_channel_points_context for {streamer.username}: {response}")
+                logger.warning(
+                    f"Invalid response from load_channel_points_context for {streamer.username}: {response}"
+                )
                 return
             if response["data"]["community"] is None:
                 raise StreamerDoesNotExistException
@@ -691,11 +865,7 @@ class Twitch(object):
                 }
 
             if community_points["availableClaim"] is not None:
-                self.claim_bonus(
-                    streamer, community_points["availableClaim"]["id"])
-
-            if streamer.settings.community_goals is True:
-                self.contribute_to_community_goals(streamer)
+                self.claim_bonus(streamer, community_points["availableClaim"]["id"])
 
             if streamer.settings.community_goals is True:
                 self.contribute_to_community_goals(streamer)
@@ -798,8 +968,7 @@ class Twitch(object):
         if Settings.logger.less is False:
             logger.info(
                 f"Claiming the moment for {streamer}!",
-                extra={"emoji": ":video_camera:",
-                       "event": Events.MOMENT_CLAIM},
+                extra={"emoji": ":video_camera:", "event": Events.MOMENT_CLAIM},
             )
 
         json_data = copy.deepcopy(GQLOperations.CommunityMomentCallout_Claim)
@@ -808,8 +977,7 @@ class Twitch(object):
 
     # === CAMPAIGNS / DROPS / INVENTORY === #
     def __get_campaign_ids_from_streamer(self, streamer):
-        json_data = copy.deepcopy(
-            GQLOperations.DropsHighlightService_AvailableDrops)
+        json_data = copy.deepcopy(GQLOperations.DropsHighlightService_AvailableDrops)
         json_data["variables"] = {"channelID": streamer.channel_id}
         response = self.post_gql_request(json_data)
         try:
@@ -836,9 +1004,7 @@ class Twitch(object):
     def __get_drops_dashboard(self, status=None):
         response = self.post_gql_request(GQLOperations.ViewerDropsDashboard)
         campaigns = (
-            response.get("data", {})
-            .get("currentUser", {})
-            .get("dropCampaigns", [])
+            response.get("data", {}).get("currentUser", {}).get("dropCampaigns", [])
             or []
         )
 
@@ -855,8 +1021,7 @@ class Twitch(object):
         for chunk in chunks:
             json_data = []
             for campaign in chunk:
-                json_data.append(copy.deepcopy(
-                    GQLOperations.DropCampaignDetails))
+                json_data.append(copy.deepcopy(GQLOperations.DropCampaignDetails))
                 json_data[-1]["variables"] = {
                     "dropID": campaign["id"],
                     "channelLogin": f"{self.twitch_login.get_user_id()}",
@@ -904,8 +1069,7 @@ class Twitch(object):
         )
 
         json_data = copy.deepcopy(GQLOperations.DropsPage_ClaimDropRewards)
-        json_data["variables"] = {
-            "input": {"dropInstanceID": drop.drop_instance_id}}
+        json_data["variables"] = {"input": {"dropInstanceID": drop.drop_instance_id}}
         response = self.post_gql_request(json_data)
         try:
             # response["data"]["claimDropRewards"] can be null and respose["data"]["errors"] != []
@@ -938,7 +1102,7 @@ class Twitch(object):
                             drop.is_claimed = self.claim_drop(drop)
                             time.sleep(random.uniform(5, 10))
 
-    def sync_campaigns(self, streamers, chunk_size=3):
+    def sync_campaigns(self, streamers, chunk_size=3, ready_event=None):
         campaigns_update = 0
         campaigns = []
         while self.running:
@@ -949,7 +1113,7 @@ class Twitch(object):
                     # or ((time.time() - campaigns_update) / 60) > 60
                     # TEMPORARY AUTO DROP CLAIMING FIX
                     # 30 minutes instead of 60 minutes
-                    or ((time.time() - campaigns_update) / 30) > 30
+                    or ((time.time() - campaigns_update) / 60) > 30
                     #####################################
                 ):
                     campaigns_update = time.time()
@@ -999,6 +1163,9 @@ class Twitch(object):
                 logger.error(f"Error while syncing inventory: {e}")
                 campaigns = []
                 self.__check_connection_handler(chunk_size)
+            finally:
+                if ready_event is not None and not ready_event.is_set():
+                    ready_event.set()
 
             self.__chuncked_sleep(60, chunk_size=chunk_size)
 
@@ -1050,8 +1217,7 @@ class Twitch(object):
                         )
 
     def contribute_to_community_goal(self, streamer, goal_id, title, amount):
-        json_data = copy.deepcopy(
-            GQLOperations.ContributeCommunityPointsCommunityGoal)
+        json_data = copy.deepcopy(GQLOperations.ContributeCommunityPointsCommunityGoal)
         json_data["variables"] = {
             "input": {
                 "amount": amount,
